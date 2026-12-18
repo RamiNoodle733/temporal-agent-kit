@@ -29,8 +29,8 @@ const usage = (cost) => ({
 function trial(task, variant, repetition, words, relevant) {
   const turn = { workflow_id: `agent-experiment/run/${task}-${variant}-${repetition}/agent`, run_id: "r", turn_number: 1 };
   const checks = {
-    reply_word_count: { outcome: words <= 150 ? "pass" : "fail", result: { status: "completed", value: words, reasoning: null, error_kind: null }, threshold: LIMIT, error: null },
-    reply_relevance: { outcome: relevant ? "pass" : "fail", result: { status: "completed", value: relevant, reasoning: null, error_kind: null }, threshold: null, error: null }
+    reply_word_count: { outcome: words <= 150 ? "pass" : "fail", result: { status: "completed", value: words, reasoning: null, error_kind: null }, criterion: LIMIT, error: null },
+    reply_relevance: { outcome: relevant ? "pass" : "fail", result: { status: "completed", value: relevant, reasoning: null, error_kind: null }, criterion: { operator: "custom", name: "is_relevant", description: null }, error: null }
   };
   const verdict = Object.values(checks).some((c) => c.outcome === "fail") ? "fail" : "pass";
   return {
@@ -39,7 +39,7 @@ function trial(task, variant, repetition, words, relevant) {
       status: "scored",
       agent: { workflow_id: turn.workflow_id, run_id: "r" },
       eval: { workflow_id: `${turn.workflow_id}/eval`, run_id: "r" },
-      result: { schema_version: 1, source: turn, checks, observations: {}, verdict },
+      result: { schema_version: 2, source: turn, checks, observations: {}, params: {}, verdict },
       usage: usage(variant === "baseline" ? 0.02 : 0.012),
       usage_error: null
     }
@@ -325,7 +325,7 @@ describe("experiment panes", () => {
     const input = {
       agent: "SupportAgent",
       agent_task_queue: "support",
-      eval_suite: "ReplyQualityEvals",
+      default_eval_suite: "ReplyQualityEvals",
       tasks: [{ id: "refund-request", handler: "ask", payload: { text: "Where is my refund?" } }],
       variants: [
         { id: "baseline", start_data: null },
@@ -349,7 +349,7 @@ describe("experiment panes", () => {
   });
 
   it("the_experiment_pane_names_the_experiment_and_switches_the_one_report_beside_it", () => {
-    const input = { agent: "SupportAgent", agent_task_queue: "support", eval_suite: "ReplyQualityEvals", tasks: [], variants: [{ id: "baseline", start_data: null }], repetitions: 3, max_concurrency: 4, trial_timeout_seconds: 300 };
+    const input = { agent: "SupportAgent", agent_task_queue: "support", default_eval_suite: "ReplyQualityEvals", tasks: [], variants: [{ id: "baseline", start_data: null }], repetitions: 3, max_concurrency: 4, trial_timeout_seconds: 300 };
     open(RUN, { ...DETAIL, input });
     const picked = [];
     const { body } = render(ExperimentOverviewPane, { props: { report: "experimentDiagnostics", onReport: (report) => picked.push(report) } });

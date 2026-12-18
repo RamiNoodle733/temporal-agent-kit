@@ -10,7 +10,7 @@ from datetime import timedelta
 from itertools import product
 from typing import Any, Self, cast
 
-from pydantic import BaseModel, Field, JsonValue, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
 from temporalio import workflow
 from temporalio.common import RetryPolicy, WorkflowIDReusePolicy
 from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowTopicHandle
@@ -38,7 +38,11 @@ from temporal_agent_kit.evals.agent_experiment_events import (
     TrialStopped,
     WorkflowExecution,
 )
-from temporal_agent_kit.evals.eval_workflow import EvalSuiteResult, _error_message
+from temporal_agent_kit.evals.eval_workflow import (
+    EvalSuiteInput,
+    EvalSuiteResult,
+    _error_message,
+)
 from temporal_agent_kit.evals.trajectory_activities import AgentTurn
 from temporal_agent_kit.evals.trial_usage import TrialUsage, price_usage
 
@@ -82,17 +86,34 @@ class AgentVariant(BaseModel):
 class ExperimentTask(BaseModel):
     """One input to a named agent handler."""
 
+    model_config = ConfigDict(extra="forbid")
+
     id: str = Field(min_length=1)
     handler: str = Field(min_length=1)
     payload: dict[str, JsonValue]
+    eval_suite: str | None = Field(default=None, min_length=1)
+    eval_params: dict[str, JsonValue] | None = None
 
 
 class AgentExperimentInput(BaseModel):
-    """Run every task, variant, and repetition using a single agent and eval suite."""
+    """Run every task, variant, and repetition using one agent and a suite per trial."""
+
+    model_config = ConfigDict(extra="forbid")
 
     agent: str = Field(min_length=1)
     agent_task_queue: str = Field(min_length=1)
-    eval_suite: str = Field(min_length=1)
+    default_eval_suite: str | None = Field(default=None, min_length=1)
+    default_eval_task_queue: str | None = Field(
+        default=None,
+        min_length=1,
+        description="The task queue of the default suite's worker. The experiment's own task "
+        "queue when unset.",
+    )
+    eval_task_queues: dict[str, str] = Field(
+        default_factory=dict,
+        description="Task queues of other suites' workers, by suite workflow type. A suite not "
+        "listed runs on the experiment's own task queue.",
+    )
     tasks: list[ExperimentTask] = Field(min_length=1)
     variants: list[AgentVariant] = Field(min_length=1)
     repetitions: int = Field(default=1, ge=1)
@@ -111,23 +132,44 @@ class AgentExperimentInput(BaseModel):
             raise ValueError("experiment task IDs must be unique")
         if len({variant.id for variant in self.variants}) != len(self.variants):
             raise ValueError("experiment variant IDs must be unique")
+        if self.default_eval_suite is None:
+            missing = [task.id for task in self.tasks if task.eval_suite is None]
+            if missing:
+                raise ValueError(f"tasks missing an eval suite: {', '.join(missing)}")
+            if self.default_eval_task_queue is not None:
+                raise ValueError("default_eval_task_queue requires a default_eval_suite")
+        used = {task.eval_suite for task in self.tasks if task.eval_suite is not None}
+        unused = sorted(set(self.eval_task_queues) - used)
+        if unused:
+            raise ValueError(f"eval_task_queues names suites no task uses: {', '.join(unused)}")
+        if any(not queue for queue in self.eval_task_queues.values()):
+            raise ValueError("eval_task_queues requires non-empty task queues")
         return self
+
+    def eval_task_queue(self, task: ExperimentTask) -> str | None:
+        """The task queue of the suite that scores ``task``: ``None`` for the experiment's own."""
+        if task.eval_suite is not None and task.eval_suite in self.eval_task_queues:
+            return self.eval_task_queues[task.eval_suite]
+        if task.eval_suite is None or task.eval_suite == self.default_eval_suite:
+            return self.default_eval_task_queue
+        return None
 
 
 class ExperimentSummary(BaseModel):
-    """An experiment's agent, eval suite, and matrix dimensions."""
+    """An experiment's agent, shared eval suite if set, and matrix dimensions."""
 
     agent: str
-    eval_suite: str
+    eval_suite: str | None
     tasks: int
     variants: int
     repetitions: int
 
     @classmethod
     def of(cls, request: AgentExperimentInput) -> ExperimentSummary:
+        suites = {task.eval_suite or request.default_eval_suite for task in request.tasks}
         return cls(
             agent=request.agent,
-            eval_suite=request.eval_suite,
+            eval_suite=next(iter(suites)) if len(suites) == 1 else None,
             tasks=len(request.tasks),
             variants=len(request.variants),
             repetitions=request.repetitions,
@@ -178,7 +220,7 @@ class _Trial:
 
 @workflow.defn(failure_exception_types=[ValidationError])
 class AgentExperiment:
-    """Coordinate a matrix, using an eval suite registered on this worker's task queue.
+    """Coordinate a matrix, using eval suites registered on this worker's task queue.
 
     Publishes its progress as ``ExperimentEvent``s on ``EXPERIMENT_EVENTS_TOPIC``, and stops on
     the ``stop_experiment`` Update. Trials start repetition first, then task, then variant, so
@@ -331,10 +373,12 @@ class AgentExperiment:
                 await self._wait_on(trial, handle, shield=True)
                 completed_agent = agent
                 self._publish(TrialAgentEnded(trial=trial.ref, error=None))
+                source = AgentTurn(workflow_id=agent.workflow_id, run_id=agent.run_id, turn_number=1)
                 suite = await workflow.start_child_workflow(
-                    request.eval_suite,
-                    AgentTurn(workflow_id=agent.workflow_id, run_id=agent.run_id, turn_number=1),
+                    cast(str, trial.task.eval_suite or request.default_eval_suite),
+                    EvalSuiteInput(source=source, params=trial.task.eval_params),
                     id=f"{trial_id}/eval",
+                    task_queue=request.eval_task_queue(trial.task),
                     result_type=EvalSuiteResult,
                     id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
                     execution_timeout=timeout,

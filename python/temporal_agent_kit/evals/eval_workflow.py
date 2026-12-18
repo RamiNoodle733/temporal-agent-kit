@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
-from inspect import iscoroutinefunction
+from inspect import Parameter, iscoroutinefunction, signature
 from math import isfinite
-from typing import Any, Generic, Literal, TypeVar, cast, overload
+from typing import Annotated, Any, ClassVar, Generic, Literal, cast, get_args, get_origin, overload
 
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel, Field, JsonValue, StrictFloat, StrictInt, TypeAdapter
+from pydantic_core import to_jsonable_python
 from temporalio import workflow
 from temporalio.common import RetryPolicy
+from typing_extensions import TypeVar
 from temporalio.exceptions import (
     ActivityError,
     ApplicationError,
@@ -28,6 +31,13 @@ from temporal_agent_kit.evals.evaluators import (
     EvaluatorResult,
     _get_evaluator_name,
 )
+from temporal_agent_kit.evals.suite_params import (
+    EvalSuiteParams,
+    NoParams,
+    _ParamRef,
+    _decode_params,
+    _encode_params,
+)
 from temporal_agent_kit.evals.trajectory_activities import (
     AgentTurn,
     TrajectoryActivities,
@@ -41,6 +51,12 @@ __all__ = [
     "Check",
     "CheckOutcome",
     "CheckResult",
+    "Criterion",
+    "Custom",
+    "CustomCriterion",
+    "EvalSuite",
+    "EvalSuiteInput",
+    "Equals",
     "EvalSuiteResult",
     "eval_suite_defn",
     "eval_suite_schema",
@@ -55,32 +71,44 @@ EVAL_VERDICT_MEMO = f"{AGENT_KIT_MEMO_PREFIX}eval_verdict"
 """The memo key under which a suite run records its verdict as it completes, so a visibility
 listing shows each finished run's verdict without reading its result."""
 
-# The attribute @agent.eval_suite_defn sets on a suite class: its evaluator names by role.
+# Suite metadata shared by the decorator, experiment builder, and schema generator.
 _SUITE_DECLARATION = "__agent_kit_eval_suite__"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
 _SuiteVerdict = Literal["pass", "fail", "incomplete", "unscored"]
 
 
+_P = TypeVar("_P", bound=EvalSuiteParams, default=NoParams)
 _Value = TypeVar("_Value")
+
+
+class EvalSuite(Generic[_P]):
+    """Base class associating a declared suite with its parameter model."""
+
+    evaluators: ClassVar[tuple[Evaluator[Any], ...]]
+
+    async def run(self, request: EvalSuiteInput) -> EvalSuiteResult:
+        raise NotImplementedError("Declare the suite with @agent.eval_suite_defn")
 
 
 @dataclass(frozen=True)
 class Check(Generic[_Value]):
-    """An evaluator and the deterministic rule that determines whether its value passes."""
+    """An evaluator and the deterministic criterion that judges its value."""
 
     evaluator: Evaluator[_Value]
-    passes: Callable[[_Value], bool]
+    criterion: AtMost | Equals | Custom[_Value, Any]
 
 
 @dataclass(frozen=True)
 class AtMost:
     """Pass when a numeric value is at or below this limit."""
 
-    value: int | float
+    value: StrictInt | StrictFloat
     operator: Literal["lte"] = field(default="lte", init=False)
 
     def __post_init__(self) -> None:
+        if isinstance(self.value, _ParamRef):
+            return
         if isinstance(self.value, bool) or not isinstance(self.value, (int, float)):
             raise TypeError("AtMost requires a numeric threshold")
         if isinstance(self.value, float) and not isfinite(self.value):
@@ -90,6 +118,64 @@ class AtMost:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise TypeError("AtMost requires a numeric evaluator value")
         return value <= self.value
+
+
+_JSON_VALUE = TypeAdapter(JsonValue)
+
+
+@dataclass(frozen=True)
+class Equals:
+    """Pass when the evaluator's value matches the expected value."""
+
+    value: JsonValue
+    operator: Literal["eq"] = field(default="eq", init=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.value, _ParamRef):
+            _JSON_VALUE.validate_python(self.value, strict=True)
+            json.dumps(self.value, allow_nan=False)
+
+    def __call__(self, value: Any) -> bool:
+        return _json_equals(to_jsonable_python(value), self.value)
+
+
+def _json_equals(actual: JsonValue, expected: JsonValue) -> bool:
+    # JSON equality any language can reproduce: objects by key, arrays in order, numbers by
+    # value (JSON has one number type), and booleans never equal to numbers.
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _json_equals(actual[key], value) for key, value in expected.items()
+        )
+    if isinstance(actual, list) and isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _json_equals(left, right) for left, right in zip(actual, expected)
+        )
+    if isinstance(actual, (dict, list)) or isinstance(expected, (dict, list)):
+        return False
+    return isinstance(actual, bool) == isinstance(expected, bool) and actual == expected
+
+
+@dataclass(frozen=True)
+class Custom(Generic[_Value, _P]):
+    """A deterministic criterion and a description of what it checks, shown with its results."""
+
+    fn: Callable[[_Value], bool] | Callable[[_Value, _P], bool]
+    description: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.description, str) or not self.description.strip():
+            raise TypeError("Custom requires a description of what the criterion checks")
+
+
+class CustomCriterion(BaseModel):
+    """The recorded identity of a custom criterion."""
+
+    operator: Literal["custom"]
+    name: str
+    description: str
+
+
+Criterion = Annotated[AtMost | Equals | CustomCriterion, Field(discriminator="operator")]
 
 
 class CheckOutcome(StrEnum):
@@ -104,18 +190,31 @@ class CheckResult(BaseModel):
 
     outcome: CheckOutcome
     result: EvaluatorResult[JsonValue]
-    threshold: AtMost | None = None
+    criterion: Criterion
     error: str | None = None
+
+
+class EvalSuiteInput(BaseModel):
+    """The turn to score and any suite parameters supplied by the caller."""
+
+    source: AgentTurn
+    params: dict[str, JsonValue] | None = None
+
+    @classmethod
+    def of(cls, source: AgentTurn, params: EvalSuiteParams | None = None) -> EvalSuiteInput:
+        """The input for a suite run on ``source``, with typed params for the suite to apply."""
+        return cls(source=source, params=_encode_params(params) if params is not None else None)
 
 
 class EvalSuiteResult(BaseModel):
     """The verdict, checks, and observations for the requested agent turn."""
 
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
     source: AgentTurn
     checks: dict[str, CheckResult]
     observations: dict[str, EvaluatorResult[JsonValue]]
     verdict: _SuiteVerdict
+    params: dict[str, JsonValue]
     # The evaluated turn's token totals by model, its subagents included, read from the
     # trajectory the suite captured. ``None`` when the suite did not report them.
     usage: list[ModelTokens] | None = None
@@ -138,13 +237,16 @@ def eval_suite_defn(
     """Declare a suite Workflow from its checks and observations.
 
     Register the class in the worker's workflows and pass its combined ``evaluators``
-    list to ``AgentKitPlugin``. Start the Workflow with an ``AgentTurn`` to capture once
+    list to ``AgentKitPlugin``. Start the Workflow with an ``EvalSuiteInput`` to capture once
     and run the evaluators concurrently. The result also reports the turn's token usage by model,
     totaled from the same capture. The Workflow type defaults to the class name.
     """
 
     def decorate(suite: _Suite) -> _Suite:
-        if hasattr(suite, "run"):
+        if not issubclass(suite, EvalSuite):
+            raise TypeError(f"{suite.__name__} must subclass EvalSuite")
+        params_type = _suite_params_type(suite)
+        if suite.run is not EvalSuite.run:
             raise TypeError(f"{suite.__name__} defines run, which @agent.eval_suite_defn provides")
         if "evaluators" in vars(suite):
             raise TypeError(
@@ -156,7 +258,7 @@ def eval_suite_defn(
             raise TypeError(f"{suite.__name__} requires at least one check or observation")
 
         named_evaluators: dict[str, Evaluator[Any]] = {}
-        named_checks: dict[str, Callable[[Any], object]] = {}
+        named_checks: dict[str, _DeclaredCriterion] = {}
         for index, check in enumerate(checks):
             evaluator = getattr(check, "evaluator", None)
             evaluator_name = _get_evaluator_name(evaluator)
@@ -165,17 +267,16 @@ def eval_suite_defn(
                     f"{suite.__name__}.checks[{index}] requires Check with an evaluator "
                     "declared with @agent.evaluator_defn or @agent.activity_evaluator_defn"
                 )
-            passes = getattr(check, "passes", None)
-            if not callable(passes) or iscoroutinefunction(passes):
-                raise TypeError(
-                    f"{suite.__name__}: check for {evaluator_name!r} requires a synchronous passes callable"
-                )
+            criterion = getattr(check, "criterion", None)
+            if not isinstance(criterion, (AtMost, Equals, Custom)):
+                raise TypeError(f"{suite.__name__}: check {evaluator_name!r} requires a criterion")
+            declared = _declare_criterion(criterion, params_type, evaluator_name)
             if evaluator_name in named_checks:
                 raise ValueError(
                     f"{suite.__name__}: evaluator {evaluator_name!r} is listed twice in checks"
                 )
             named_evaluators[evaluator_name] = cast(Evaluator[Any], evaluator)
-            named_checks[evaluator_name] = passes
+            named_checks[evaluator_name] = declared
 
         for index, evaluator in enumerate(observations):
             evaluator_name = _get_evaluator_name(evaluator)
@@ -194,24 +295,29 @@ def eval_suite_defn(
                 )
             named_evaluators[evaluator_name] = evaluator
 
-        suite.evaluators = tuple(named_evaluators.values())  # type: ignore[attr-defined]
-        setattr(
-            suite,
-            _SUITE_DECLARATION,
-            _SuiteDeclaration(
-                checks=tuple(named_checks),
-                observations=tuple(name for name in named_evaluators if name not in named_checks),
-            ),
+        declaration = _SuiteDeclaration(
+            params=params_type,
+            checks=named_checks,
+            observations=tuple(name for name in named_evaluators if name not in named_checks),
         )
-        suite.run = _suite_run(suite, named_evaluators, named_checks)  # type: ignore[attr-defined]
+        suite.evaluators = tuple(named_evaluators.values())  # type: ignore[attr-defined]
+        setattr(suite, _SUITE_DECLARATION, declaration)
+        suite.run = _suite_run(suite, declaration, named_evaluators)  # type: ignore[attr-defined]
         return workflow.defn(name=name)(suite)
 
     return decorate(cls) if cls is not None else decorate
 
 
 @dataclass(frozen=True)
+class _DeclaredCriterion:
+    rule: AtMost | Equals | Custom[Any, Any]
+    takes_params: bool = False
+
+
+@dataclass(frozen=True)
 class _SuiteDeclaration:
-    checks: tuple[str, ...]
+    params: type[EvalSuiteParams]
+    checks: dict[str, _DeclaredCriterion]
     observations: tuple[str, ...]
 
 
@@ -243,6 +349,7 @@ def eval_suite_schema(cls: type) -> dict[str, Any]:
         "source": f"{cls.__module__}:{cls.__qualname__}",
         "checks": list(declaration.checks),
         "observations": list(declaration.observations),
+        "params": declaration.params.model_json_schema(mode="validation"),
     }
 
 
@@ -253,13 +360,103 @@ def _suite_members(suite: type, attribute: str) -> Sequence[Any]:
     return members
 
 
+def _suite_params_type(suite: type) -> type[EvalSuiteParams]:
+    for base in getattr(suite, "__orig_bases__", ()):
+        if get_origin(base) is EvalSuite:
+            (params_type,) = get_args(base)
+            if isinstance(params_type, type) and issubclass(params_type, EvalSuiteParams):
+                return params_type
+            raise TypeError(f"{suite.__name__} must declare a concrete EvalSuiteParams type")
+    return NoParams
+
+
+def _suite_spec(suite: type) -> tuple[str, _SuiteDeclaration]:
+    declaration = vars(suite).get(_SUITE_DECLARATION)
+    definition = workflow._Definition.from_class(suite)
+    if (
+        not isinstance(declaration, _SuiteDeclaration)
+        or definition is None
+        or definition.name is None
+    ):
+        raise TypeError(f"{suite.__qualname__} is not an @agent.eval_suite_defn class")
+    return definition.name, declaration
+
+
+def _declare_criterion(
+    criterion: AtMost | Equals | Custom[Any, Any],
+    params_type: type[EvalSuiteParams],
+    name: str,
+) -> _DeclaredCriterion:
+    if isinstance(criterion, Custom):
+        if not callable(criterion.fn) or iscoroutinefunction(criterion.fn):
+            raise TypeError(f"Check {name!r} requires a synchronous custom criterion")
+        parameters = tuple(signature(criterion.fn).parameters.values())
+        if len(parameters) not in (1, 2) or any(
+            p.kind not in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
+            for p in parameters
+        ):
+            raise TypeError(
+                f"Check {name!r} requires a custom criterion taking value or value and params"
+            )
+        if len(parameters) == 2 and params_type is NoParams:
+            raise TypeError(f"Check {name!r} takes params but the suite has no params model")
+        return _DeclaredCriterion(criterion, takes_params=len(parameters) == 2)
+    ref = criterion.value
+    if isinstance(ref, _ParamRef) and (
+        not issubclass(params_type, ref.model) or ref.name not in params_type.model_fields
+    ):
+        raise TypeError(f"Check {name!r} references a field outside {params_type.__name__}")
+    return _DeclaredCriterion(criterion)
+
+
+def _resolve_criterion(
+    declared: _DeclaredCriterion, params: EvalSuiteParams, params_json: dict[str, Any]
+) -> tuple[Callable[[Any], object], Criterion]:
+    criterion = declared.rule
+    if isinstance(criterion, Custom):
+        fn = criterion.fn
+        label = getattr(fn, "__qualname__", type(fn).__qualname__)
+        record = CustomCriterion(operator="custom", name=label, description=criterion.description)
+        if declared.takes_params:
+            fn_with_params = cast(Callable[[Any, Any], bool], fn)
+            return lambda value: fn_with_params(value, params), record
+        return cast(Callable[[Any], bool], fn), record
+    if isinstance(criterion.value, _ParamRef):
+        # Criteria hold JSON values: a date param compares and records as its ISO string.
+        criterion = type(criterion)(params_json[criterion.value.name])
+    return criterion, criterion
+
+
+def _resolve_suite_checks(
+    declaration: _SuiteDeclaration, params: EvalSuiteParams
+) -> dict[str, tuple[Callable[[Any], object], Criterion]]:
+    resolved = {}
+    params_json = params.model_dump(mode="json")
+    for name, criterion in declaration.checks.items():
+        try:
+            resolved[name] = _resolve_criterion(criterion, params, params_json)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Check {name!r}: {exc}") from exc
+    return resolved
+
+
 def _suite_run(
     suite: type,
+    declaration: _SuiteDeclaration,
     evaluators: dict[str, Evaluator[Any]],
-    rules: dict[str, Callable[[Any], object]],
 ) -> Callable[..., Awaitable[EvalSuiteResult]]:
-    async def run(self: object, source: AgentTurn) -> EvalSuiteResult:
+    async def run(self: object, request: EvalSuiteInput) -> EvalSuiteResult:
+        source = request.source
         workflow.upsert_memo({EVAL_SOURCE_MEMO: source.model_dump(mode="json")})
+        try:
+            params = _decode_params(declaration.params, request.params)
+            applied_params = params.model_dump(mode="json")
+        except ValueError as exc:
+            raise ApplicationError(str(exc), type="InvalidEvalParams", non_retryable=True) from exc
+        try:
+            effective_rules = _resolve_suite_checks(declaration, params)
+        except ValueError as exc:
+            raise ApplicationError(str(exc), type="InvalidEvalCriterion", non_retryable=True) from exc
         trajectory = await workflow.execute_activity_method(
             TrajectoryActivities.capture_trajectory,
             source,
@@ -275,8 +472,8 @@ def _suite_run(
         checks: dict[str, CheckResult] = {}
         observations: dict[str, EvaluatorResult[JsonValue]] = {}
         for name, outcome in zip(evaluators, outcomes, strict=True):
-            if name in rules:
-                checks[name] = _run_check(rules[name], outcome)
+            if name in effective_rules:
+                checks[name] = _run_check(*effective_rules[name], outcome)
             else:
                 observations[name] = _serialize_result(outcome)
         verdict = _determine_suite_verdict(tuple(checks.values()))
@@ -287,12 +484,16 @@ def _suite_run(
             checks=checks,
             observations=observations,
             verdict=verdict,
+            params=applied_params,
             usage=model_tokens(turn_tree.all),
         )
 
     run.__qualname__ = f"{suite.__qualname__}.run"
     run.__module__ = suite.__module__
-    run.__annotations__ = {"source": AgentTurn, "return": EvalSuiteResult}
+    run.__annotations__ = {
+        "request": EvalSuiteInput,
+        "return": EvalSuiteResult,
+    }
     return workflow.run(run)
 
 
@@ -321,7 +522,9 @@ async def _run_evaluator(
         return _execution_error(cause)
 
 
-def _run_check(passes: Callable[[Any], object], result: EvaluatorResult[Any]) -> CheckResult:
+def _run_check(
+    passes: Callable[[Any], object], criterion: Criterion, result: EvaluatorResult[Any]
+) -> CheckResult:
     error = None
     if result.status == "skipped":
         outcome = CheckOutcome.SKIPPED
@@ -342,8 +545,12 @@ def _run_check(passes: Callable[[Any], object], result: EvaluatorResult[Any]) ->
     serialized = _serialize_result(result)
     if serialized.status == "error":
         outcome = CheckOutcome.ERROR
-    threshold = passes if isinstance(passes, AtMost) else None
-    return CheckResult(outcome=outcome, result=serialized, threshold=threshold, error=error)
+    return CheckResult(
+        outcome=outcome,
+        result=serialized,
+        criterion=criterion,
+        error=error,
+    )
 
 
 def _serialize_result(result: EvaluatorResult[Any]) -> EvaluatorResult[JsonValue]:

@@ -178,17 +178,17 @@ export interface EvaluatorResult {
   error_kind: "reported" | "execution" | null;
 }
 
-/** A check's limit, when its rule is one the SDK can describe (`AtMost`). */
-export interface CheckThreshold {
-  value: number;
-  operator: "lte";
-}
+/** The resolved criterion applied to a check. */
+export type CheckCriterion =
+  | { operator: "lte"; value: number }
+  | { operator: "eq"; value: JsonValue }
+  | { operator: "custom"; name: string; description: string | null };
 
 /** A check's outcome: the suite's rule applied to its evaluator's result. */
 export interface CheckResult {
   outcome: "pass" | "fail" | "skipped" | "error";
   result: EvaluatorResult;
-  threshold: CheckThreshold | null;
+  criterion: CheckCriterion;
   /** Why the rule itself failed, when it raised. */
   error: string | null;
 }
@@ -205,6 +205,7 @@ export interface EvalSuiteResult {
   schema_version: number;
   source: AgentTurn;
   checks: Record<string, CheckResult>;
+  params: JsonRecord;
   observations: Record<string, EvaluatorResult>;
   verdict: "pass" | "fail" | "incomplete" | "unscored";
   /** The agent's model usage on the evaluated turn, subagents included, from the events the
@@ -271,6 +272,8 @@ export interface ExperimentTask {
   id: string;
   handler: string;
   payload: JsonRecord;
+  eval_suite?: string | null;
+  eval_params?: JsonRecord | null;
 }
 
 /** An agent's complete init data for one variant; none starts it as a session starts. */
@@ -284,7 +287,7 @@ export interface AgentVariant {
 export interface AgentExperimentInput {
   agent: string;
   agent_task_queue: string;
-  eval_suite: string;
+  default_eval_suite: string | null;
   tasks: ExperimentTask[];
   variants: AgentVariant[];
   repetitions: number;
@@ -410,7 +413,7 @@ export interface AgentExperimentResult {
 /** What an experiment records about itself as it starts, so a list shows it without its input. */
 export interface ExperimentSummary {
   agent: string;
-  eval_suite: string;
+  eval_suite: string | null;
   tasks: number;
   variants: number;
   repetitions: number;
@@ -513,11 +516,11 @@ export type ExperimentEventFrame = ExperimentEventBody & {
   resume_offset: number;
 };
 
-/** What `POST /api/experiments` takes: an agent and a suite by registry key. */
+/** What `POST /api/experiments` takes: an agent and a default suite by registry key. */
 export interface StartExperimentRequest {
   agent: string;
-  eval_suite: string;
-  tasks: ExperimentTask[];
+  default_eval_suite: string;
+  tasks: Omit<ExperimentTask, "eval_suite" | "eval_params">[];
   variants: AgentVariant[];
   repetitions: number;
   max_concurrency: number;

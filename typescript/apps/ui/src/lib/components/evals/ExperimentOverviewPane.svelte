@@ -87,7 +87,8 @@
 </script>
 
 <ExperimentFrame {api} head {onNewExperiment} actions={canStop ? actions : undefined}>
-  {#snippet setup(input: AgentExperimentInput)}
+  {#snippet setup(input: AgentExperimentInput, run: ExperimentRun)}
+    {@const suite = run.summary ? run.summary.eval_suite : input.default_eval_suite}
     {@const differences = variantDifferences(input.variants)}
     {#if onReport}
       <nav class="reports" aria-labelledby="experiment-reports">
@@ -106,12 +107,12 @@
     {:else if ended}
       <ExperimentProgress run={ended.run} figures={ended.figures} phase={ended.phase} index={1} />
     {/if}
-    <ExperimentSection index={firstSection} label="Run" title={`${count(input.tasks.length * input.variants.length * input.repetitions, "trial")} of ${input.agent}, scored by ${input.eval_suite}`}>
+    <ExperimentSection index={firstSection} label="Run" title={`${count(input.tasks.length * input.variants.length * input.repetitions, "trial")} of ${input.agent}${suite ? ` scored by ${suite}` : ""}`}>
       <dl class="facts">
         <dt>Agent</dt>
         <dd><span class="mono">{input.agent}</span> <span class="muted">on <span class="mono">{input.agent_task_queue}</span></span></dd>
         <dt>Eval suite</dt>
-        <dd class="mono">{input.eval_suite}</dd>
+        <dd class="mono">{suite ?? "—"}</dd>
         <dt>Trials</dt>
         <dd>
           {count(input.tasks.length * input.variants.length * input.repetitions, "trial")}
