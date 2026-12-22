@@ -12,14 +12,21 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import tempfile
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
+from temporal_agent_kit.event_export.metrics import (
+    MetricsNoEvents,
+    MetricsReport,
+    MetricsUnreadable,
+    MetricsWindow,
+)
 from temporal_agent_kit.event_export.sink import EventSink
 from temporal_agent_kit.event_export.stream import ExportedStream, StreamItem
 
@@ -36,6 +43,15 @@ DEFAULT_EVENTS_DIR = Path("~/.temporal-agent-kit/events")
 DEFAULT_INLINING_ROW_LIMIT = 1000
 """Writes of at most this many rows to one table are stored in the catalog, not as a Parquet
 file, until a checkpoint flushes them. DuckLake's own default (10) is below a typical page."""
+
+READ_METRICS_TIMEOUT = timedelta(seconds=10)
+"""How long a metrics report may take, counting its wait for the reports ahead of it."""
+
+_READ_THREADS = 4
+"""The most cores one report uses, so reading a large lake leaves the worker the rest."""
+
+_READ_MEMORY = "512MB"
+"""The most memory DuckDB uses for one report; past it, a report spills to temporary files."""
 
 _ALIAS = "agentkit_lake"
 _INSERT_CHUNK_ROWS = 200
@@ -121,6 +137,9 @@ class DuckLakeEventSink(EventSink):
         # of the worker needs (DNS lookups among them). Made on first use: the workflow
         # sandbox re-imports this module for the default sink and never connects.
         self._executor: ThreadPoolExecutor | None = None
+        # Reports have one thread of their own, so an export never waits for one. More wouldn't
+        # answer sooner: a report over a large lake already uses several cores.
+        self._read_executor: ThreadPoolExecutor | None = None
         self._connection: duckdb.DuckDBPyConnection | None = None
 
     @classmethod
@@ -158,6 +177,60 @@ class DuckLakeEventSink(EventSink):
             return
         await self._run(lambda con: _append(con, stream, first_seq, items))
 
+    async def read_metrics(self, window: MetricsWindow) -> MetricsReport:
+        """The report, or why there is none after ``READ_METRICS_TIMEOUT``. A report nobody
+        waits for any more is stopped, or never started."""
+        if self._read_executor is None:
+            self._read_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="ducklake-sink-read"
+            )
+        read = _Read()
+        report = self._read_executor.submit(self._read_metrics, window, time.time(), read)
+        limit = READ_METRICS_TIMEOUT.total_seconds()
+        try:
+            done, _ = await asyncio.wait([asyncio.wrap_future(report)], timeout=limit)
+            if done:
+                return report.result()
+            return MetricsUnreadable(
+                source=_source_label(self._location()),
+                error=(
+                    f"The report took longer than {limit:g} seconds."
+                    if read.started
+                    else "The worker is busy with other reports. Try again in a moment."
+                ),
+            )
+        finally:
+            await _stop(report, read)
+
+    def _read_metrics(
+        self, window: MetricsWindow, now: float, read: _Read | None = None
+    ) -> MetricsReport:
+        """Read on a read-only connection of its own, so a report never waits for an export, or
+        an export for a report, and reading never creates or recreates a lake."""
+        import duckdb
+
+        from temporal_agent_kit.event_export.ducklake_metrics import read_report
+
+        read = read or _Read()
+        read.started = True
+        location = self._location()
+        source = _source_label(location)
+        if location.directory is not None and not (location.directory / "catalog.sqlite").exists():
+            return MetricsNoEvents(source=source)
+        try:
+            with tempfile.TemporaryDirectory(prefix="ducklake-sink-read-") as spill:
+                con = self._open(location, ["READ_ONLY"])
+                read.connection = con
+                try:
+                    con.execute(f"SET threads = {min(_READ_THREADS, os.cpu_count() or 1)}")
+                    con.execute(f"SET memory_limit = {_sql_string(_READ_MEMORY)}")
+                    con.execute("SET temp_directory = ?", [spill])
+                    return read_report(con, source, window, now)
+                finally:
+                    con.close()
+        except duckdb.Error as e:
+            return MetricsUnreadable(source=source, error=_without_options(str(e), location))
+
     async def checkpoint(self) -> None:
         """Flush rows stored in the catalog into Parquet files, merge small files, expire old
         snapshots and delete files nothing references. Queries are correct without it; they
@@ -169,6 +242,9 @@ class DuckLakeEventSink(EventSink):
         executor.submit(self._disconnect).result()
         executor.shutdown()
         self._executor = None
+        if self._read_executor is not None:
+            self._read_executor.shutdown()
+            self._read_executor = None
 
     def _disconnect(self) -> None:
         if self._connection is not None:
@@ -206,27 +282,71 @@ class DuckLakeEventSink(EventSink):
         return self._connection
 
     def _attach(self, location: _Location) -> duckdb.DuckDBPyConnection:
-        import duckdb
-
         if location.directory is not None:
             (location.directory / "data").mkdir(parents=True, exist_ok=True)
+        return self._open(location, [f"DATA_INLINING_ROW_LIMIT {self._inlining_row_limit}"])
+
+    def _open(self, location: _Location, options: Sequence[str]) -> duckdb.DuckDBPyConnection:
+        import duckdb
+
         con = duckdb.connect()
         try:
             for statement in self._setup:
                 con.execute(statement)
             con.execute("INSTALL ducklake")
             con.execute("LOAD ducklake")
-            options = [f"DATA_INLINING_ROW_LIMIT {self._inlining_row_limit}"]
+            options = [*options]
             if location.data_path is not None:
                 options.append(f"DATA_PATH {_sql_string(location.data_path)}")
-            con.execute(
-                f"ATTACH {_sql_string(location.lake)} AS {_ALIAS} ({', '.join(options)})"
-            )
+            con.execute(f"ATTACH {_sql_string(location.lake)} AS {_ALIAS} ({', '.join(options)})")
             con.execute(f"USE {_ALIAS}")
         except BaseException:
             con.close()
             raise
         return con
+
+
+@dataclass
+class _Read:
+    """What a report being read on the read thread has got to."""
+
+    started: bool = False
+    connection: duckdb.DuckDBPyConnection | None = None
+
+
+async def _stop(report: Future[MetricsReport], read: _Read) -> None:
+    """Take ``report`` off the queue, or interrupt the query it is running."""
+    if report.done() or report.cancel():
+        return
+    # An interrupt between two of the report's queries does nothing, so repeat it. Give up after
+    # a second: a call that is waiting on the network can't be interrupted.
+    for _ in range(20):
+        if read.connection is not None:
+            read.connection.interrupt()
+        await asyncio.sleep(0.05)
+        if report.done():
+            return
+
+
+def _catalog_options(location: _Location) -> str | None:
+    """The attach string's connection options, which can hold a password; ``None`` for a catalog
+    that is a file."""
+    kind, _, rest = location.lake.removeprefix("ducklake:").partition(":")
+    return None if kind in ("sqlite", "duckdb") or not rest else rest
+
+
+def _source_label(location: _Location) -> str:
+    """What to call the lake where anyone can read it: never its connection options."""
+    if location.directory is not None:
+        return str(location.directory)
+    options = _catalog_options(location)
+    return location.lake if options is None else location.lake.removesuffix(options) + "…"
+
+
+def _without_options(message: str, location: _Location) -> str:
+    """``message`` with the connection options it may quote left out."""
+    options = _catalog_options(location)
+    return message if options is None else message.replace(options, "…")
 
 
 DEFAULT_EVENT_SINK = DuckLakeEventSink.default()
